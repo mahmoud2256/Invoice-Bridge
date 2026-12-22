@@ -9,6 +9,7 @@ Run locally:
     streamlit run app.py
 """
 
+import difflib
 import io
 import re
 import xml.etree.ElementTree as ET
@@ -388,6 +389,11 @@ def process_voucher_transactions(df):
     # drop the aggregate/contra VAT rows that carry no vendor account
     df = df[df["Vendor account"] != ""]
 
+    if "Date" in df.columns:
+        df["Voucher Date"] = pd.to_datetime(df["Date"], errors="coerce")
+    else:
+        df["Voucher Date"] = pd.NaT
+
     split = df["Document"].apply(split_document)
     df["Sales Invoice"] = split.apply(lambda t: t[0])
     df["Vendor Invoice Raw"] = split.apply(lambda t: t[1])
@@ -436,6 +442,7 @@ def process_voucher_transactions(df):
         rows.append(
             {
                 "Sales Invoice": sales_inv,
+                "Voucher Date": g["Voucher Date"].min(),
                 "Vendor Account": vendor_acc,
                 "Sales Amount": round(sales_amount, 2),
                 "VAT Amount": round(vat_amount, 2),
@@ -451,6 +458,7 @@ def process_voucher_transactions(df):
         rows,
         columns=[
             "Sales Invoice",
+            "Voucher Date",
             "Vendor Account",
             "Sales Amount",
             "VAT Amount",
@@ -575,6 +583,10 @@ def build_stage1_output(voucher_df, payments_df, masterdata_df):
         vendor_names = list(dict.fromkeys(n for names in g["Vendor Names"] for n in names))
         categories = list(dict.fromkeys(n for names in g["Categories"] for n in names))
 
+        # earliest voucher date of the merged lines
+        dates = g["Voucher Date"].dropna()
+        voucher_date = dates.min().date() if len(dates) else None
+
         # Supplier type: masterdata first, then the international vendor
         # account, then (as a hint only) the vendor name.
         supplier_type = supplier_type_lookup.get(vendor_acc, "")
@@ -590,6 +602,7 @@ def build_stage1_output(voucher_df, payments_df, masterdata_df):
                 "Supplier Type": supplier_type,
                 "Tax ID": tax_id_lookup.get(vendor_acc, ""),
                 "Sales Invoice": sales_invoices,
+                "Voucher Date": voucher_date,
                 "Vendor Invoice No (Voucher)": "/".join(voucher_nos),
                 "Vendor Invoice No (Payment)": payment_nos[0] if payment_nos else "",
                 "COGS": round(g["Sales Amount"].sum(), 2),
@@ -763,6 +776,108 @@ def find_portal_only_invoices(stage1_df, eta_df, masterdata_df):
     return portal_only[[c for c in wanted if c in portal_only.columns]].reset_index(drop=True)
 
 
+# Minimum invoice-number similarity (0-1) for a "possible match" hint.
+POSSIBLE_MATCH_MIN_SIMILARITY = 0.75
+
+
+def invoice_similarity(a, b):
+    """How alike two invoice numbers are, 0 to 1 (loose form, ignores zeros/dots/case)."""
+    a, b = normalize_invoice_no(a), normalize_invoice_no(b)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    short, long_ = sorted((a, b), key=len)
+    if len(short) >= 4 and short in long_:
+        return 0.9
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def _system_numbers(row):
+    numbers = [p for p in str(row["Vendor Invoice No (Voucher)"]).split("/") if p]
+    if row["Vendor Invoice No (Payment)"]:
+        numbers.append(row["Vendor Invoice No (Payment)"])
+    return numbers
+
+
+def _amount_label(system_total, portal_total):
+    try:
+        same = abs(float(system_total) - float(portal_total)) <= MATCH_TOLERANCE
+    except (TypeError, ValueError):
+        return "amount unknown"
+    return "same amount" if same else "amount differs"
+
+
+def add_possible_matches(final_df, portal_only_df):
+    """Add hint-only columns linking unmatched system and portal invoices.
+
+    Works strictly inside the same tax ID and is based on invoice-number
+    similarity; the amount is only a tie-breaker and is shown in the hint.
+    The hints never change a status or any figure.
+    """
+    final_df = final_df.copy()
+    portal_only_df = portal_only_df.copy()
+    final_df["Possible Portal Match"] = ""
+    portal_only_df["Possible System Match"] = ""
+
+    tax_col, no_col, total_col = "الرقم الضريبى للبائع", "الرقم الداخلى", "إجمالى الفاتورة"
+    if (
+        final_df.empty
+        or portal_only_df.empty
+        or any(c not in portal_only_df.columns for c in (tax_col, no_col))
+    ):
+        return final_df, portal_only_df
+
+    system_by_tax = {}
+    not_found = final_df[
+        (final_df["Match Status"] == "Not Found in Portal") & (final_df["Tax ID"] != "")
+    ]
+    for idx, srow in not_found.iterrows():
+        system_by_tax.setdefault(srow["Tax ID"], []).append((idx, srow))
+
+    portal_by_tax = {}
+    for idx, prow in portal_only_df.iterrows():
+        portal_by_tax.setdefault(prow[tax_col], []).append((idx, prow))
+
+    for tax_id, system_rows in system_by_tax.items():
+        portal_rows = portal_by_tax.get(tax_id, [])
+        if not portal_rows:
+            continue
+
+        # system invoice -> best portal invoice
+        for s_idx, srow in system_rows:
+            best = None
+            for _, prow in portal_rows:
+                sim = max((invoice_similarity(n, prow[no_col]) for n in _system_numbers(srow)), default=0.0)
+                if sim < POSSIBLE_MATCH_MIN_SIMILARITY:
+                    continue
+                label = _amount_label(srow["Vendor Invoice Total"], prow.get(total_col))
+                rank = (sim, label == "same amount")
+                if best is None or rank > best[0]:
+                    best = (rank, prow[no_col], label)
+            if best:
+                final_df.at[s_idx, "Possible Portal Match"] = f"{best[1]} (similar number, {best[2]})"
+
+        # portal invoice -> best system invoice
+        for p_idx, prow in portal_rows:
+            best = None
+            for _, srow in system_rows:
+                scored = [(invoice_similarity(n, prow[no_col]), n) for n in _system_numbers(srow)]
+                if not scored:
+                    continue
+                sim, number = max(scored)
+                if sim < POSSIBLE_MATCH_MIN_SIMILARITY:
+                    continue
+                label = _amount_label(srow["Vendor Invoice Total"], prow.get(total_col))
+                rank = (sim, label == "same amount")
+                if best is None or rank > best[0]:
+                    best = (rank, f"{srow['Sales Invoice']} / {number}", label)
+            if best:
+                portal_only_df.at[p_idx, "Possible System Match"] = f"{best[1]} (similar number, {best[2]})"
+
+    return final_df, portal_only_df
+
+
 # --------------------------------------------------------------------------
 # UI
 # --------------------------------------------------------------------------
@@ -825,8 +940,11 @@ if run_btn:
     with st.spinner("Comparing against ETA portal..."):
         final_df = compare_with_eta(stage1_df, eta_df)
 
+    portal_only_df = find_portal_only_invoices(stage1_df, eta_df, masterdata_df)
+    final_df, portal_only_df = add_possible_matches(final_df, portal_only_df)
+
     st.session_state["final_df"] = final_df
-    st.session_state["portal_only_df"] = find_portal_only_invoices(stage1_df, eta_df, masterdata_df)
+    st.session_state["portal_only_df"] = portal_only_df
 
 if "final_df" in st.session_state:
     final_df = st.session_state["final_df"]
@@ -842,12 +960,12 @@ if "final_df" in st.session_state:
     c4.metric("Not Found in Portal", int(not_found))
 
     display_cols = [
-        "Vendor Account", "Vendor name", "Supplier Type", "Tax ID", "Sales Invoice",
+        "Vendor Account", "Vendor name", "Supplier Type", "Tax ID", "Sales Invoice", "Voucher Date",
         "Vendor Invoice No (Voucher)", "Vendor Invoice No (Payment)", "Vendor Invoice No (Portal Matched)",
         "COGS", "إجمالى المبيعات", "Portal Fees & Deductions", "COGS vs إجمالى المبيعات (Difference)",
         "SUPPLIERS VAT", "ضريبة القيمة المضافة", "SUPPLIERS VAT vs ضريبة القيمة المضافة (Difference)",
         "Vendor Invoice Total", "ETA Invoice Total", "Amount Difference",
-        "Match Status", "Category",
+        "Match Status", "Category", "Possible Portal Match",
     ]
     final_df = final_df[[c for c in display_cols if c in final_df.columns]]
 
@@ -908,9 +1026,9 @@ if "final_df" in st.session_state:
 
         # column groups -> (header color, body tint)
         ID_COLS = {
-            "Vendor Account", "Vendor name", "Supplier Type", "Tax ID", "Sales Invoice",
+            "Vendor Account", "Vendor name", "Supplier Type", "Tax ID", "Sales Invoice", "Voucher Date",
             "Vendor Invoice No (Voucher)", "Vendor Invoice No (Payment)",
-            "Vendor Invoice No (Portal Matched)", "Category",
+            "Vendor Invoice No (Portal Matched)", "Category", "Possible Portal Match",
         }
         COGS_COLS = {"COGS", "إجمالى المبيعات", "Portal Fees & Deductions", "COGS vs إجمالى المبيعات (Difference)"}
         VAT_COLS = {"SUPPLIERS VAT", "ضريبة القيمة المضافة", "SUPPLIERS VAT vs ضريبة القيمة المضافة (Difference)"}
@@ -981,6 +1099,8 @@ if "final_df" in st.session_state:
                 else:
                     _, tint = GROUP_COLORS[group_of(col_name)]
                     cell.fill = PatternFill(start_color=tint, end_color=tint, fill_type="solid")
+                if col_name == "Voucher Date" and cell.value is not None:
+                    cell.number_format = "mm-dd-yy"  # shown in the user's regional date format
                 if col_idx in numeric_col_idx and isinstance(cell.value, (int, float)):
                     cell.number_format = "#,##0.00"
                     cell.alignment = Alignment(horizontal="right")
@@ -990,6 +1110,8 @@ if "final_df" in st.session_state:
             letter = get_column_letter(idx)
             max_len = max([len(str(col_name))] + [len(str(v)) for v in final_df[col_name].astype(str)])
             ws.column_dimensions[letter].width = min(max(max_len + 3, 12), 34)
+        ws.column_dimensions[get_column_letter(columns.index("Possible Portal Match") + 1)].width = 48
+        ws.column_dimensions[get_column_letter(columns.index("Voucher Date") + 1)].width = 14
 
         ws.freeze_panes = "A2"
         ws.auto_filter.ref = ws.dimensions
@@ -1014,7 +1136,9 @@ if "final_df" in st.session_state:
                 cell.fill = PatternFill(start_color="2B3350", end_color="2B3350", fill_type="solid")
                 cell.font = Font(bold=True, color="FFFFFF", size=11)
                 cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-                ws2.column_dimensions[get_column_letter(idx)].width = 24
+                ws2.column_dimensions[get_column_letter(idx)].width = (
+                    48 if col_name == "Possible System Match" else 24
+                )
             ws2.freeze_panes = "A2"
 
     st.download_button(
